@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Private per-project agent context, kept outside the repository in ~/.agent-context.
+# why: lives outside the store because sandboxed agents may write to the store, and
+# Claude hooks and the OpenCode service run this script outside the sandbox.
+set -euo pipefail
+
+store="${AGENT_CONTEXT_HOME:-$HOME/.agent-context}"
+
+usage() {
+  cat <<'EOF'
+usage: agent-ctx <command> [dir]
+  init [dir]     create the context folder for the repository containing dir (default: .)
+  dir [dir]      print the context folder; exit 1 when there is none
+  render [dir]   print the context as agents receive it
+  hook-claude    Claude Code SessionStart hook (reads the hook JSON on stdin)
+EOF
+}
+
+# Main worktree of the repository, so every linked worktree maps to the same project.
+main_root() {
+  local common
+  common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  case $common in
+    */.git) printf '%s\n' "${common%/.git}" ;;
+    *) printf '%s\n' "${common%.git}" ;;
+  esac
+}
+
+origin_slug() {
+  local url
+  url=$(git -C "$1" remote get-url origin 2>/dev/null) || return 0
+  url=${url%/}
+  url=${url%.git}
+  awk -F'[/:]' '{ print $(NF-1) "/" $NF }' <<<"$url"
+}
+
+# projects.map lines: "<repo path or org/repo> <folder name>"; the folder name is the last word.
+project_name() {
+  local root slug line key name
+  root=$(main_root "$1") || return 1
+  if [[ -f $store/projects.map ]]; then
+    slug=$(origin_slug "$root")
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+      name=${line##*[[:space:]]}
+      key=${line%[[:space:]]*}
+      key=${key%"${key##*[![:space:]]}"}
+      key=${key#"${key%%[![:space:]]*}"}
+      key=${key/#\~/$HOME}
+      if [[ $key == "$root" || ( -n $slug && $key == "$slug" ) ]]; then
+        printf '%s\n' "$name"
+        return
+      fi
+    done <"$store/projects.map"
+  fi
+  basename "$root"
+}
+
+context_dir() {
+  local name
+  name=$(project_name "$1") || return 1
+  [[ -d $store/projects/$name ]] || return 1
+  printf '%s\n' "$store/projects/$name"
+}
+
+# Files in dir, NUL-separated, without those matched by .agentignore files (gitignore syntax).
+# why: git implements gitignore matching but needs a repository, so a throwaway one is used.
+listed_files() (
+  local tmp
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  git init -q --bare "$tmp"
+  git --git-dir="$tmp" --work-tree="$1" ls-files -z --others --exclude-per-directory=.agentignore | LC_ALL=C sort -z
+)
+
+render() {
+  local dir file
+  dir=$(context_dir "$1") || return 0
+  printf 'Private context for this project, kept outside the repository in %s.\n' "$dir"
+  printf 'These files are not part of the repository: never copy them into it or mention them in commits. You may edit them; treat AGENTS.md here like a project AGENTS.md.\n'
+  if [[ -f $dir/AGENTS.md ]]; then
+    printf '\n'
+    cat "$dir/AGENTS.md"
+  fi
+  local -a files=()
+  while IFS= read -r -d '' file; do
+    case $file in
+      AGENTS.md | .claude/skills/* | .agentignore | */.agentignore) ;;
+      *) files+=("$dir/$file") ;;
+    esac
+  done < <(listed_files "$dir")
+  if ((${#files[@]})); then
+    printf '\n\nPrivate project documents; read the ones relevant to the task:\n'
+    printf -- '- %s\n' "${files[@]}"
+  fi
+}
+
+case ${1-} in
+  init)
+    name=$(project_name "${2:-.}") || { echo "agent-ctx: not inside a git repository" >&2; exit 1; }
+    mkdir -p "$store/projects/$name/docs"
+    [[ -e $store/projects/$name/AGENTS.md ]] || printf '# %s\n\n' "$name" >"$store/projects/$name/AGENTS.md"
+    printf '%s\n' "$store/projects/$name"
+    ;;
+  dir) context_dir "${2:-.}" ;;
+  render) render "${2:-.}" ;;
+  hook-claude)
+    cwd=$(jq -r '.cwd // empty')
+    text=$(render "${cwd:-.}")
+    [[ -z $text ]] || jq -n --arg c "$text" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $c}}'
+    ;;
+  -h | --help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
